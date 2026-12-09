@@ -63,6 +63,35 @@ Unit tests in normal mode take about 1-2 minutes to check all 4+ billion float32
 
 Unit tests in short mode use a small subset (around 229 float32 inputs) and finish in under 0.01 second while still reaching 100% code coverage.
 
+## Rounding Modes and Batch Conversion
+In addition to the default round-to-nearest-even conversion, all four IEEE 754
+rounding directions are available through `Fromfloat32WithMode` and the batch
+entry point `Fromfloat32Batch`:
+
+* `RoundNearestEven` — ties to even (the default, identical to `Fromfloat32`).
+* `RoundTowardZero` — truncate toward zero.
+* `RoundTowardNegativeInf` — every inexact result moves toward −∞.
+* `RoundTowardPositiveInf` — every inexact result moves toward +∞.
+
+```
+// Single value with an explicit rounding mode.
+h, err := float16.Fromfloat32WithMode(f, float16.RoundTowardNegativeInf)
+if err != nil { // err is float16.ErrInvalidRoundingMode for out-of-range modes
+    log.Fatal(err)
+}
+
+// Batch conversion: min(len(dst), len(src)) values, returns the count.
+// Disjoint slices allocate nothing and use F16C hardware on amd64; the
+// slices may also share a backing array (the source is read before any
+// overlapping destination byte is written).
+n, err := float16.Fromfloat32Batch(dst, src, float16.RoundTowardPositiveInf)
+```
+
+NaN and infinity inputs are unaffected by rounding mode; NaN results keep the
+same quiet-bit convention as `Fromfloat32` (use `FromNaN32ps` to preserve
+signaling NaNs). The directed modes differ from nearest-even only on inexact
+finite values, including ties, subnormals, underflow and overflow.
+
 ## Usage
 Install with `go get github.com/x448/float16`.
 ```
@@ -104,6 +133,13 @@ Inf(sign int) Float16              // Float16 of IEEE 754 binary16 infinity acco
 
 PrecisionFromfloat32(f32 float32) Precision  // quickly indicates exact, ..., overflow, underflow
                                              // (inline and < 1 ns/op)
+
+Fromfloat32WithMode(f32 float32, mode RoundingMode) (Float16, error)
+                                             // Float16 converted with one of the four
+                                             // IEEE 754 rounding directions.
+Fromfloat32Batch(dst []Float16, src []float32, mode RoundingMode) (int, error)
+                                             // Batch conversion; zero-alloc on disjoint
+                                             // slices, F16C-accelerated on amd64.
 // Exported methods
 (f Float16) Float32() float32      // float32 number converted from f16 using lossless conversion
 (f Float16) Bits() uint16          // the IEEE 754 binary16 representation of f

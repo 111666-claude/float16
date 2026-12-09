@@ -8,11 +8,59 @@ package float16
 
 import (
 	"math"
+	"math/bits"
 	"strconv"
+	"unsafe"
 )
 
 // Float16 represents IEEE 754 half-precision floating-point numbers (binary16).
 type Float16 uint16
+
+// RoundingMode selects the rule used when a float32 value is not exactly
+// representable as a binary16 number. The modes match the four IEEE 754
+// directed rounding attributes.
+type RoundingMode uint8
+
+const (
+	// RoundNearestEven rounds to the nearest representable value; ties
+	// (values exactly halfway between two binary16 numbers) round to the
+	// value whose least significant bit is zero. This is the IEEE 754
+	// default rounding direction and the mode used by Fromfloat32.
+	RoundNearestEven RoundingMode = iota
+
+	// RoundTowardZero rounds toward zero, truncating any dropped
+	// significand bits (sometimes called "chop").
+	RoundTowardZero
+
+	// RoundTowardNegativeInf rounds toward negative infinity: every
+	// inexact result moves to the next more negative binary16 value.
+	RoundTowardNegativeInf
+
+	// RoundTowardPositiveInf rounds toward positive infinity: every
+	// inexact result moves to the next more positive binary16 value.
+	RoundTowardPositiveInf
+)
+
+// ErrInvalidRoundingMode indicates a RoundingMode outside the four defined
+// constants was passed to a conversion function.
+const ErrInvalidRoundingMode = float16Error("float16: invalid rounding mode, expected one of RoundNearestEven, RoundTowardZero, RoundTowardNegativeInf, RoundTowardPositiveInf")
+
+// String returns the IEEE 754 name of the rounding direction. Values outside
+// the four constants report as an invalid rounding mode.
+func (m RoundingMode) String() string {
+	switch m {
+	case RoundNearestEven:
+		return "RoundNearestEven"
+	case RoundTowardZero:
+		return "RoundTowardZero"
+	case RoundTowardNegativeInf:
+		return "RoundTowardNegativeInf"
+	case RoundTowardPositiveInf:
+		return "RoundTowardPositiveInf"
+	default:
+		return "InvalidRoundingMode(" + strconv.Itoa(int(m)) + ")"
+	}
+}
 
 // Precision indicates whether the conversion to Float16 is
 // exact, subnormal without dropped bits, inexact, underflow, or overflow.
@@ -89,7 +137,7 @@ func PrecisionFromfloat32(f32 float32) Precision {
 	}
 
 	if exp < -14 {
-		// Subnormals. Caller may want to test these further.
+		// Subnormals. Caller may want to test this further.
 		// There are 2046 subnormals that can successfully round-trip f32->f16->f32
 		// and 20 of those 2046 have 32-bit input coef == 0.
 		// RFC 7049 and 7049bis Draft 12 don't precisely define "preserves value"
@@ -112,6 +160,97 @@ func Frombits(u16 uint16) Float16 {
 // IEEE default rounding (nearest int, with ties to even).
 func Fromfloat32(f32 float32) Float16 {
 	return Float16(f32bitsToF16bits(math.Float32bits(f32)))
+}
+
+// Fromfloat32WithMode returns a Float16 value converted from f32 using the
+// specified IEEE 754 rounding mode. It returns ErrInvalidRoundingMode if mode
+// is not one of the four RoundingMode constants. NaN and infinity inputs are
+// unaffected by rounding mode, and NaN results always have the quiet bit set
+// (matching Fromfloat32; use FromNaN32ps to preserve signaling NaNs).
+func Fromfloat32WithMode(f32 float32, mode RoundingMode) (Float16, error) {
+	if mode > RoundTowardPositiveInf {
+		return NaN(), ErrInvalidRoundingMode
+	}
+	return Float16(f32bitsToF16bitsRounded(math.Float32bits(f32), mode)), nil
+}
+
+// Fromfloat32Batch converts float32 values from src into Float16 values in
+// dst, using the specified IEEE 754 rounding mode. It converts min(len(dst),
+// len(src)) values and returns the number converted; any remaining elements
+// of the longer slice are left untouched. It returns 0 and ErrInvalidRoundingMode
+// without touching either slice when mode is not one of the four RoundingMode
+// constants.
+//
+// The source slice is never modified. The slices may share a backing array
+// (for example through unsafe.Slice on a common allocation): conversions are
+// ordered so a destination write can never overwrite a source value that has
+// not yet been read. Disjoint slices, including normal batch usage, allocate
+// no temporary memory. When the destination begins no later than the source
+// in a shared array the pass runs in place; when it begins inside the source
+// the source is copied once, because an in-place narrowing transform has no
+// constant-memory form in general.
+func Fromfloat32Batch(dst []Float16, src []float32, mode RoundingMode) (int, error) {
+	if mode > RoundTowardPositiveInf {
+		return 0, ErrInvalidRoundingMode
+	}
+	n := len(dst)
+	if len(src) < n {
+		n = len(src)
+	}
+	if n == 0 {
+		return 0, nil
+	}
+	dst = dst[:n]
+	src = src[:n]
+
+	if !overlaps(dst, src) {
+		// Disjoint slices: the F16C fast path allocates nothing and does the
+		// bulk of the work; the scalar fallback handles other architectures.
+		if !batchConvertFast(dst, src, mode) {
+			for i := 0; i < n; i++ {
+				dst[i] = Float16(f32bitsToF16bitsRounded(math.Float32bits(src[i]), mode))
+			}
+		}
+		return n, nil
+	}
+
+	// The slices share a backing array. When the destination starts no later
+	// than the source, a forward walk is safe: destination byte i lies within
+	// source byte i*2, so each write only touches source slots whose indices
+	// are no greater than the one being written.
+	srcBase := uintptr(unsafe.Pointer(&src[0]))
+	dstBase := uintptr(unsafe.Pointer(&dst[0]))
+	if dstBase <= srcBase {
+		for i := 0; i < n; i++ {
+			dst[i] = Float16(f32bitsToF16bitsRounded(math.Float32bits(src[i]), mode))
+		}
+		return n, nil
+	}
+
+	// The destination overlaps the source inside the shared array. Because
+	// each destination element is half the width of a source element, a
+	// destination write can overwrite a source slot at a higher index before
+	// that slot is converted; neither a forward nor a backward walk avoids
+	// this for every byte offset, and no constant-memory in-place narrowing
+	// transform exists in general. Snapshot the source once, then convert
+	// from the copy, which is correct for every overlap geometry. The
+	// throughput-oriented disjoint path above allocates nothing; this branch
+	// only runs for genuinely overlapping slices.
+	saved := make([]float32, n)
+	copy(saved, src)
+	for i := 0; i < n; i++ {
+		dst[i] = Float16(f32bitsToF16bitsRounded(math.Float32bits(saved[i]), mode))
+	}
+	return n, nil
+}
+
+// overlaps reports whether the byte ranges of the two slices intersect.
+func overlaps(dst []Float16, src []float32) bool {
+	d0 := uintptr(unsafe.Pointer(&dst[0]))
+	s0 := uintptr(unsafe.Pointer(&src[0]))
+	dEnd := d0 + uintptr(len(dst))*2
+	sEnd := s0 + uintptr(len(src))*4
+	return d0 < sEnd && s0 < dEnd
 }
 
 // ErrInvalidNaNValue indicates a NaN was not received.
@@ -307,4 +446,140 @@ func f32bitsToF16bits(u32 uint32) uint16 {
 		return uint16((halfSign | uHalfExp | halfCoef) + 1)
 	}
 	return uint16(halfSign | uHalfExp | halfCoef)
+}
+
+// f32bitsToF16bitsRounded returns uint16 (Float16 bits) converted from the
+// specified float32 bits under the given IEEE 754 rounding mode. NaN results
+// have the quiet bit set, matching f32bitsToF16bits.
+func f32bitsToF16bitsRounded(u32 uint32, mode RoundingMode) uint16 {
+	sign := u32 & 0x80000000
+	exp := u32 & 0x7f800000
+	coef := u32 & 0x007fffff
+
+	if exp == 0x7f800000 {
+		// NaN or Infinity: rounding does not apply.
+		nanBit := uint32(0)
+		if coef != 0 {
+			nanBit = uint32(0x0200)
+		}
+		return uint16((sign >> 16) | uint32(0x7c00) | nanBit | (coef >> 13))
+	}
+
+	halfSign := sign >> 16
+
+	// Build the 24-bit significand with the implicit leading 1 at bit 23,
+	// and the unbiased exponent of that leading bit.
+	var full uint32
+	var unbiased int32
+	if exp == 0 {
+		if coef == 0 {
+			// signed zero
+			return uint16(halfSign)
+		}
+		// Normalize the subnormal float32: locate its leading 1 (position
+		// 0..22) to recover the unbiased exponent and 24-bit significand.
+		k := int32(31 - bits.LeadingZeros32(coef))
+		unbiased = -149 + k
+		full = coef << uint32(23-k)
+	} else {
+		unbiased = int32(exp>>23) - 127
+		full = coef | 0x00800000
+	}
+
+	halfExp := unbiased + 15
+
+	if halfExp >= 0x1f {
+		// Magnitude at or above the overflow boundary.
+		return uint16(halfSign | overflowEncoding(mode, sign != 0))
+	}
+
+	if halfExp <= 0 {
+		// Subnormal binary16 result (or zero). The shift is 14 - halfExp;
+		// it can reach 38 for the smallest float32 subnormals.
+		shift := uint32(14 - halfExp)
+		keep := shiftRightRounded(full, shift, mode, sign != 0)
+		return uint16(halfSign | keep)
+	}
+
+	// Normal binary16 result: 13 dropped bits.
+	keep := shiftRightRounded(full, 13, mode, sign != 0)
+	if keep >= 0x7c00 {
+		// Rounding carried through the largest finite encoding.
+		return uint16(halfSign | overflowEncoding(mode, sign != 0))
+	}
+	if keep >= 0x0800 {
+		// The significand carried from 1.111.. to 10.000..: the exponent
+		// increments and the fraction is zero.
+		return uint16(halfSign | (uint32(halfExp+1) << 10))
+	}
+	return uint16(halfSign | (uint32(halfExp) << 10) | (keep & 0x03ff))
+}
+
+// overflowEncoding returns the binary16 magnitude bits (without sign) for an
+// input that overflows the finite binary16 range under the given mode.
+func overflowEncoding(mode RoundingMode, negative bool) uint32 {
+	const inf = uint32(0x7c00)
+	const maxFinite = uint32(0x7bff)
+	switch mode {
+	case RoundTowardZero:
+		return maxFinite
+	case RoundTowardNegativeInf:
+		if negative {
+			return inf
+		}
+		return maxFinite
+	case RoundTowardPositiveInf:
+		if negative {
+			return maxFinite
+		}
+		return inf
+	default:
+		return inf
+	}
+}
+
+// shiftRightRounded rounds the 24-bit significand full right by shift bits
+// under the given mode. The returned value is the rounded integer magnitude;
+// callers handle any carry into the exponent. For shift >= 32 the whole
+// significand lies below the half-ULP, so nearest-even and toward-zero
+// produce zero and only directed rounding can produce one.
+func shiftRightRounded(full uint32, shift uint32, mode RoundingMode, negative bool) uint32 {
+	if shift == 0 {
+		return full
+	}
+	keep := full >> shift
+	if shift >= 32 {
+		// No tie bit exists within the 24-bit significand: every nonzero
+		// remainder is strictly less than half an ULP.
+		if (mode == RoundTowardNegativeInf && negative) ||
+			(mode == RoundTowardPositiveInf && !negative) {
+			return keep + 1
+		}
+		return keep
+	}
+	dropped := full & (uint32(1)<<shift - 1)
+	if dropped == 0 {
+		return keep
+	}
+	switch mode {
+	case RoundTowardZero:
+		return keep
+	case RoundTowardNegativeInf:
+		if negative {
+			return keep + 1
+		}
+		return keep
+	case RoundTowardPositiveInf:
+		if !negative {
+			return keep + 1
+		}
+		return keep
+	default:
+		// Round to nearest, ties to even.
+		tie := uint32(1) << (shift - 1)
+		if dropped > tie || (dropped == tie && keep&1 != 0) {
+			return keep + 1
+		}
+		return keep
+	}
 }
