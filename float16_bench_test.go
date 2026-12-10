@@ -14,6 +14,69 @@ var resultF16 float16.Float16
 var resultF32 float32
 var resultStr string
 var pcn float16.Precision
+var resultInt int
+
+// nan32psBenchSrc returns n float32 NaNs with mixed signs, quiet/signaling
+// bits, and payloads, generated deterministically.
+func nan32psBenchSrc(n int) []float32 {
+	src := make([]float32, n)
+	x := uint32(0x12345678)
+	for i := range src {
+		// xorshift32
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		// random sign and payload, all exponent bits set, nonzero payload
+		src[i] = math.Float32frombits((x & 0x807fffff) | 0x7f800000 | (uint32(i) & 0x7fffff))
+	}
+	// make sure every payload is nonzero
+	for i := range src {
+		if math.Float32bits(src[i])&0x007fffff == 0 {
+			src[i] = math.Float32frombits(math.Float32bits(src[i]) | 1)
+		}
+	}
+	return src
+}
+
+func BenchmarkFromNaN32psTo(b *testing.B) {
+	const n = 10 * 1024 * 1024 // 10485760 values
+	src := nan32psBenchSrc(n)
+	dst := make([]float16.Float16, n)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	converted := 0
+	for i := 0; i < b.N; i++ {
+		var err error
+		converted, err = float16.FromNaN32psTo(dst, src)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	resultInt = converted
+	b.ReportMetric(float64(b.N)*float64(n)/b.Elapsed().Seconds()/1e9, "Gvalue/s")
+}
+
+func BenchmarkFromNaN32psScalarLoop(b *testing.B) {
+	const n = 10 * 1024 * 1024
+	src := nan32psBenchSrc(n)
+	dst := make([]float16.Float16, n)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j, f := range src {
+			f16, err := float16.FromNaN32ps(f)
+			if err != nil {
+				b.Fatal(err)
+			}
+			dst[j] = f16
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(b.N)*float64(n)/b.Elapsed().Seconds()/1e9, "Gvalue/s")
+}
 
 func BenchmarkFloat32pi(b *testing.B) {
 	result := float32(0)

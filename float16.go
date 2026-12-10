@@ -150,6 +150,57 @@ func FromNaN32ps(nan float32) (Float16, error) {
 	return Float16(u16), nil
 }
 
+// ErrDstTooShort indicates the destination slice is shorter than the source slice.
+const ErrDstTooShort = float16Error("float16: dst slice is shorter than src slice")
+
+// FromNaN32psTo converts each IEEE 754 NaN in src to IEEE binary16 NaN in dst
+// using the same rules as FromNaN32ps: sign, quiet/signaling bit, and payload
+// are preserved, and a result that would become infinity (sNaN with empty
+// payload) has its lowest payload bit set to keep it a NaN.
+//
+// FromNaN32psTo returns the number of values converted. It returns
+// ErrDstTooShort if len(dst) < len(src). Otherwise, conversion stops at the
+// first src element that is not an IEEE 754 NaN and the number of values
+// converted so far is returned with ErrInvalidNaNValue; elements of dst at
+// and beyond that count are left unmodified. An empty src returns 0, nil.
+//
+// Elements are converted in forward order, so dst may overlap src if dst
+// begins at or before src in memory (e.g. converting a float32 buffer to
+// Float16 in place at the same start address). Other overlapping layouts
+// have unspecified behavior.
+func FromNaN32psTo(dst []Float16, src []float32) (int, error) {
+	if len(dst) < len(src) {
+		return 0, ErrDstTooShort
+	}
+	if isLittleEndian {
+		return fromNaN32psToLE(dst, src)
+	}
+	return fromNaN32psToGeneric(dst, src)
+}
+
+// fromNaN32psToGeneric is the portable implementation of FromNaN32psTo.
+func fromNaN32psToGeneric(dst []Float16, src []float32) (int, error) {
+	for i, f := range src {
+		f16, err := FromNaN32ps(f)
+		if err != nil {
+			return i, err
+		}
+		dst[i] = f16
+	}
+	return len(src), nil
+}
+
+// nan32bitsToF16 converts the bits of an IEEE 754 float32 NaN to binary16
+// using the same rules as FromNaN32ps, without validating that u32 is a NaN.
+func nan32bitsToF16(u32 uint32) Float16 {
+	low := (u32 >> 13) & 0x03ff
+	u16 := uint16(u32>>16)&0x8000 | 0x7c00 | uint16(low)
+	// If payload became 0 (result would be infinity), set lowest payload
+	// bit to keep it a NaN, same as FromNaN32ps.
+	u16 |= uint16(((low - 1) >> 15) & 1)
+	return Float16(u16)
+}
+
 // NaN returns a Float16 of IEEE 754 binary16 not-a-number (NaN).
 // Returned NaN value 0x7e01 has all exponent bits = 1 with the
 // first and last bits = 1 in the significand. This is consistent

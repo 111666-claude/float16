@@ -88,6 +88,7 @@ package float16 // import "github.com/x448/float16"
 // Exported types and consts
 type Float16 uint16
 const ErrInvalidNaNValue = float16Error("float16: invalid NaN value, expected IEEE 754 NaN")
+const ErrDstTooShort = float16Error("float16: dst slice is shorter than src slice")
 
 // Exported functions
 Fromfloat32(f32 float32) Float16   // Float16 number converted from f32 using IEEE 754 default rounding
@@ -97,6 +98,10 @@ Fromfloat32(f32 float32) Float16   // Float16 number converted from f32 using IE
 FromNaN32ps(nan float32) (Float16, error)   // Float16 NaN without modifying quiet bit.
                                             // The "ps" suffix means "preserve signaling".
                                             // Returns sNaN and ErrInvalidNaNValue if nan isn't a NaN.
+
+FromNaN32psTo(dst []Float16, src []float32) (int, error)   // batch version of FromNaN32ps.
+                                            // Returns count converted and ErrInvalidNaNValue at
+                                            // first non-NaN, or ErrDstTooShort if dst is short.
                                  
 Frombits(b16 uint16) Float16       // Float16 number corresponding to b16 (IEEE 754 binary16 rep.)
 NaN() Float16                      // Float16 of IEEE 754 binary16 not-a-number
